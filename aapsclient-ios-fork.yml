@@ -1,0 +1,284 @@
+# AAPSClient for iPhone: build in GitHub Actions and upload to your own TestFlight.
+#
+# Unofficial. Not made or supported by the AAPS developers. Source and instructions:
+# https://github.com/TomaszSmart/AAPSClient-iOS-build
+#
+# Put this file in YOUR fork of nightscout/AndroidAPS as
+#   .github/workflows/aapsclient-ios-fork.yml
+# and add the six secrets from the instructions. You never edit anything else in the fork, so
+# "Sync fork" after a new AAPS release cannot conflict with it.
+#
+# What it changes, and only in the temporary copy of the code on the GitHub machine:
+#  - the app identifier: the developers' `app.aaps.client` belongs to their Apple team, so the app
+#    is signed as `org.nightscout.<TEAMID>.aapsclient` (same pattern as Trio);
+#  - the fallback version in the Xcode project, which in 4.0.1 still says 4.0.0 and stops the
+#    build on GitHub (the Gradle version check is strict when CI is set);
+#  - the Kotlin framework is built as Debug: the Release one does not fit in the memory of a
+#    GitHub macOS machine;
+#  - signing goes through Fastlane Match instead of Xcode automatic signing, which Apple refuses
+#    for a team with no registered iPhone.
+#
+# The secrets are given only to the steps that talk to Apple, never to the Gradle build.
+#
+# Secrets (Settings -> Secrets and variables -> Actions -> Secrets), the same names as Trio uses:
+#   TEAMID, FASTLANE_KEY_ID, FASTLANE_ISSUER_ID, FASTLANE_KEY, GH_PAT, MATCH_PASSWORD
+# Optional variable (same page, Variables tab):
+#   MATCH_REPO  owner/name of the certificate repository, default <your account>/Match-Secrets
+
+name: AAPSClient iOS - build to TestFlight (fork)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Two uploads at once would take the same build number. Never cancel one that may have uploaded.
+  group: aapsclient-ios-fork
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    # Only in forks. The developers' own repository has its own TestFlight workflow.
+    if: github.repository != 'nightscout/AndroidAPS'
+    runs-on: macos-latest
+    timeout-minutes: 300
+
+    env:
+      MATCH_REPO: ${{ vars.MATCH_REPO || format('{0}/Match-Secrets', github.repository_owner) }}
+      AAPS_SCHEME: AAPSClient
+
+    steps:
+      # Only emptiness is checked, never a value, so nothing about a secret reaches the log.
+      - name: Check the secrets are present
+        env:
+          TEAMID: ${{ secrets.TEAMID }}
+          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+        run: |
+          missing=""
+          for name in TEAMID FASTLANE_KEY_ID FASTLANE_ISSUER_ID FASTLANE_KEY GH_PAT MATCH_PASSWORD; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing secrets:$missing. Add them in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          echo "All six secrets are present. Certificates repository: $MATCH_REPO"
+
+      - uses: actions/checkout@v5
+        with:
+          # The About screen's build stamp comes from `git describe`, which needs the tags.
+          fetch-depth: 0
+
+      - name: Adapt the Xcode project for your Apple team
+        run: |
+          set -euo pipefail
+          PBX=ios/app/AAPSClient.xcodeproj/project.pbxproj
+          APP_VERSION=$(grep -oE 'appVersion = "[^"]+"' buildSrc/src/main/kotlin/Versions.kt | cut -d'"' -f2)
+          MARKETING=${APP_VERSION%%-*}
+          [ -n "$MARKETING" ] || { echo "::error::Could not read appVersion from Versions.kt"; exit 1; }
+          perl -pi -e "s/AAPS_MARKETING_VERSION:default=[^)\"]+/AAPS_MARKETING_VERSION:default=$MARKETING/g" "$PBX"
+          perl -pi -e 's/PRODUCT_BUNDLE_IDENTIFIER = app\.aaps\.client2;/PRODUCT_BUNDLE_IDENTIFIER = "org.nightscout.\$(DEVELOPMENT_TEAM).aapsclient2";/g' "$PBX"
+          perl -pi -e 's/PRODUCT_BUNDLE_IDENTIFIER = app\.aaps\.client;/PRODUCT_BUNDLE_IDENTIFIER = "org.nightscout.\$(DEVELOPMENT_TEAM).aapsclient";/g' "$PBX"
+          echo "AAPS $APP_VERSION, app identifier org.nightscout.<TEAMID>.aapsclient"
+
+      # Written here rather than kept in the fork, so the fork stays one added file.
+      - name: Write the Fastlane files
+        run: |
+          mkdir -p ios/app/fastlane
+          cat > ios/app/fastlane/Matchfile <<'RUBY'
+          git_url("https://github.com/#{ENV.fetch('MATCH_REPO')}.git")
+          storage_mode("git")
+          type("appstore")
+          RUBY
+          cat > ios/app/fastlane/Fastfile <<'RUBY'
+          default_platform(:ios)
+
+          ENV["FASTLANE_XCODEBUILD_SETTINGS_TIMEOUT"] = "120"
+
+          TEAMID = ENV.fetch("TEAMID")
+          SCHEME = ENV.fetch("AAPS_SCHEME", "AAPSClient")
+          BUNDLE_ID = "org.nightscout.#{TEAMID}.#{SCHEME == 'AAPSClient2' ? 'aapsclient2' : 'aapsclient'}"
+          PROJECT = File.expand_path("../AAPSClient.xcodeproj", __dir__)
+          OUTPUT = File.expand_path("../build", __dir__)
+
+          def api_key
+            app_store_connect_api_key(
+              key_id: ENV.fetch("FASTLANE_KEY_ID"),
+              issuer_id: ENV.fetch("FASTLANE_ISSUER_ID"),
+              key_content: ENV.fetch("FASTLANE_KEY")
+            )
+          end
+
+          def signing(key, readonly)
+            match(
+              type: "appstore",
+              readonly: readonly,
+              api_key: key,
+              team_id: TEAMID,
+              app_identifier: [BUNDLE_ID],
+              git_basic_authorization: Base64.strict_encode64("x-access-token:#{ENV.fetch('GH_PAT')}")
+            )
+          end
+
+          platform :ios do
+            desc "Before the long build: identifier, app record, certificate and profile"
+            lane :preflight do
+              key = api_key
+              unless Spaceship::ConnectAPI::BundleId.find(BUNDLE_ID)
+                UI.message("Registering the identifier #{BUNDLE_ID}")
+                Spaceship::ConnectAPI::BundleId.create(name: "AAPSClient", platform: "IOS", identifier: BUNDLE_ID)
+              end
+              unless Spaceship::ConnectAPI::App.find(BUNDLE_ID)
+                UI.user_error!(
+                  "There is no app for #{BUNDLE_ID} in App Store Connect yet. The identifier is " \
+                  "registered now: create the app (instructions, step 7) and run this workflow again."
+                )
+              end
+              setup_ci if ENV["CI"]
+              signing(key, false)
+            end
+
+            desc "Sign with Match, build and upload to TestFlight"
+            lane :testflight_client do
+              setup_ci if ENV["CI"]
+              key = api_key
+              signing(key, true)
+              profile = Actions.lane_context[SharedValues::MATCH_PROVISIONING_PROFILE_MAPPING][BUNDLE_ID]
+
+              # Manual App Store signing for the Release build of this one target, set through the
+              # xcodeproj gem (update_code_signing_settings refuses this project format).
+              require "xcodeproj"
+              project = Xcodeproj::Project.open(PROJECT)
+              target = project.targets.find { |t| t.name == SCHEME } or UI.user_error!("No target #{SCHEME}")
+              release = target.build_configurations.find { |c| c.name == "Release" } or UI.user_error!("No Release")
+              s = release.build_settings
+              s["CODE_SIGN_STYLE"] = "Manual"
+              s["DEVELOPMENT_TEAM"] = TEAMID
+              s["CODE_SIGN_IDENTITY"] = "iPhone Distribution"
+              s["CODE_SIGN_IDENTITY[sdk=iphoneos*]"] = "iPhone Distribution"
+              s["PROVISIONING_PROFILE_SPECIFIER"] = profile
+              s["PRODUCT_BUNDLE_IDENTIFIER"] = BUNDLE_ID
+              # Debug Kotlin framework in the Release archive: the Release one runs out of memory.
+              s["KOTLIN_FRAMEWORK_KIND"] = "debug"
+              target.shell_script_build_phases.each do |phase|
+                next unless phase.shell_script.include?("Release) KOTLIN_BUILD=Release ;;")
+                phase.shell_script = phase.shell_script.sub("Release) KOTLIN_BUILD=Release ;;", "Release) KOTLIN_BUILD=Debug ;;")
+              end
+              project.save
+              UI.message("Signing #{SCHEME} with '#{profile}' for #{BUNDLE_ID}")
+
+              gym(
+                project: PROJECT,
+                scheme: SCHEME,
+                configuration: "Release",
+                destination: "generic/platform=iOS",
+                export_method: "app-store",
+                export_options: { provisioningProfiles: { BUNDLE_ID => profile } },
+                output_directory: OUTPUT,
+                output_name: "#{SCHEME}.ipa",
+                buildlog_path: File.join(OUTPUT, "logs")
+              )
+
+              upload_to_testflight(
+                api_key: key,
+                app_identifier: BUNDLE_ID,
+                ipa: File.join(OUTPUT, "#{SCHEME}.ipa"),
+                skip_waiting_for_build_processing: true
+              )
+            end
+          end
+          RUBY
+
+      - name: Install fastlane
+        run: fastlane --version || sudo gem install fastlane --no-document
+
+      # A few minutes, and it stops here with a clear message if something on the Apple side is
+      # missing, instead of after an hour of building.
+      - name: Check the Apple side (identifier, app, certificate)
+        working-directory: ios/app
+        env:
+          TEAMID: ${{ secrets.TEAMID }}
+          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+        run: fastlane preflight
+
+      - name: Load jdk version
+        run: echo "JAVA_VERSION=$(jq -r '.default' .github/jdk-map.json)" >> $GITHUB_ENV
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: 'temurin'
+
+      # Restore and save separately, so a failed run still leaves a warm cache for the next one.
+      - name: Restore Gradle and Kotlin/Native caches
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.konan
+          key: kmp-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: kmp-${{ runner.os }}-${{ runner.arch }}-
+
+      # gradle.properties is sized for a much larger machine; a GitHub macOS runner has 7 GB.
+      - name: Size Gradle for the runner
+        run: |
+          mkdir -p ~/.gradle
+          {
+            echo "org.gradle.jvmargs=-Xmx4g -XX:+UseParallelGC -Xss4m"
+            echo "org.gradle.workers.max=3"
+            echo "kotlin.daemon.jvm.options=-Xmx2g"
+          } >> ~/.gradle/gradle.properties
+
+      # Build number = minutes since 2024-01-01, so it always goes up.
+      - name: Generate the version numbers
+        run: ./gradlew --console=plain --no-daemon :ios:shell:generateIosVersionXcconfig
+
+      - name: Provide the team id
+        env:
+          TEAMID: ${{ secrets.TEAMID }}
+        run: echo "DEVELOPMENT_TEAM = $TEAMID" > ios/app/Signing.local.xcconfig
+
+      - name: Build the Kotlin framework for the device
+        run: ./gradlew --console=plain --no-daemon :ios:shell:linkDebugFrameworkIosArm64
+
+      - name: Sign, build and upload to TestFlight
+        working-directory: ios/app
+        env:
+          TEAMID: ${{ secrets.TEAMID }}
+          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+        run: fastlane testflight_client
+
+      - name: Save Gradle and Kotlin/Native caches
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.konan
+          key: kmp-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aapsclient-ios-logs
+          if-no-files-found: ignore
+          path: ios/app/build/logs
+          retention-days: 7
